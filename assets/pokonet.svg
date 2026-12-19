@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <!-- Shield silhouette path -->
+    <clipPath id="shieldClip">
+      <path d="M64 10 C65.8 10 67.4 10.4 69 11 L106.5 24 C109.4 25 111 27.5 111 30.6 V59.5 C111 89.2 91.5 108.5 66.8 117.2 C65 117.8 63 117.8 61.2 117.2 C36.5 108.5 17 89.2 17 59.5 V30.6 C17 27.5 18.6 25 21.5 24 L59 11 C60.6 10.4 62.2 10 64 10 Z"/>
+    </clipPath>
+
+    <!-- Subtle native GNOME/Ubuntu downward drop shadow (no glow) -->
+    <filter id="iconShadow" x="-10%" y="-8%" width="120%" height="122%">
+      <feDropShadow dx="0" dy="2.5" stdDeviation="2.2" flood-color="#000000" flood-opacity="0.24"/>
+    </filter>
+
+    <!-- Clean modern emerald-to-deep-teal body gradient -->
+    <linearGradient id="shieldBody" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#22c59b"/>
+      <stop offset="52%" stop-color="#0d9488"/>
+      <stop offset="100%" stop-color="#0b6477"/>
+    </linearGradient>
+
+    <!-- Subtle top-to-bottom inner rim highlight -->
+    <linearGradient id="rimLight" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.42"/>
+      <stop offset="35%" stop-color="#ffffff" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#042f2e" stop-opacity="0.32"/>
+    </linearGradient>
+
+    <!-- Subtle bottom-edge 3D lip like Yaru/GNOME icons -->
+    <linearGradient id="bottomLip" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#074f5c"/>
+      <stop offset="100%" stop-color="#053844"/>
+    </linearGradient>
+
+    <!-- Crisp white emblem gradient (very gentle top-to-bottom tone) -->
+    <linearGradient id="emblemFill" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#e6fffa"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Main Shield with clean native drop shadow -->
+  <g filter="url(#iconShadow)">
+    <!-- Subtle dark base edge for tactile desktop icon depth -->
+    <path d="M64 12 C65.8 12 67.4 12.4 69 13 L106.5 26 C109.4 27 111 29.5 111 32.6 V61 C111 90.4 91.5 109.6 66.8 118.2 C65 118.8 63 118.8 61.2 118.2 C36.5 109.6 17 90.4 17 61 V32.6 C17 29.5 18.6 27 21.5 26 L59 13 C60.6 12.4 62.2 12 64 12 Z"
+          fill="url(#bottomLip)"/>
+
+    <!-- Primary Shield Body -->
+    <path d="M64 10 C65.8 10 67.4 10.4 69 11 L106.5 24 C109.4 25 111 27.5 111 30.6 V59.5 C111 89.2 91.5 108.5 66.8 117.2 C65 117.8 63 117.8 61.2 117.2 C36.5 108.5 17 89.2 17 59.5 V30.6 C17 27.5 18.6 25 21.5 24 L59 11 C60.6 10.4 62.2 10 64 10 Z"
+          fill="url(#shieldBody)"/>
+
+    <!-- Clean geometric two-tone fold (right half slightly deeper, Material/GNOME style) -->
+    <g clip-path="url(#shieldClip)">
+      <rect x="64" y="8" width="52" height="114" fill="#042f2e" opacity="0.14"/>
+    </g>
+
+    <!-- Crisp inner edge rim -->
+    <path d="M64 11.2 C65.6 11.2 67 11.5 68.5 12.1 L106 25.1 C108.4 25.9 109.8 28 109.8 30.6 V59.5 C109.8 88.4 90.8 107.3 66.4 116 C64.8 116.5 63.2 116.5 61.6 116 C37.2 107.3 18.2 88.4 18.2 59.5 V30.6 C18.2 28 19.6 25.9 22 25.1 L59.5 12.1 C61 11.5 62.4 11.2 64 11.2 Z"
+          fill="none" stroke="url(#rimLight)" stroke-width="2"/>
+  </g>
+
+  <!-- Crisp Network Mesh Emblem (no glow, razor-sharp at dock sizes) -->
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <!-- Subtle shadow beneath emblem for legibility -->
+    <g transform="translate(0, 1.5)" opacity="0.2">
+      <polygon points="64,34 89,51 81,84 47,84 39,51" fill="none" stroke="#042f2e" stroke-width="3.2"/>
+      <g stroke="#042f2e" stroke-width="4.2">
+        <line x1="64" y1="62" x2="64" y2="34"/>
+        <line x1="64" y1="62" x2="89" y2="51"/>
+        <line x1="64" y1="62" x2="81" y2="84"/>
+        <line x1="64" y1="62" x2="47" y2="84"/>
+        <line x1="64" y1="62" x2="39" y2="51"/>
+      </g>
+      <circle cx="64" cy="34" r="6" fill="#042f2e"/>
+      <circle cx="89" cy="51" r="6" fill="#042f2e"/>
+      <circle cx="81" cy="84" r="6" fill="#042f2e"/>
+      <circle cx="47" cy="84" r="6" fill="#042f2e"/>
+      <circle cx="39" cy="51" r="6" fill="#042f2e"/>
+      <circle cx="64" cy="62" r="10.5" fill="#042f2e"/>
+    </g>
+
+    <!-- Outer pentagon links -->
+    <polygon points="64,34 89,51 81,84 47,84 39,51"
+             fill="none" stroke="#ccfbf1" stroke-opacity="0.72" stroke-width="3.2"/>
+
+    <!-- Central spokes (solid white so vertical line renders crisply in librsvg) -->
+    <g stroke="#ffffff" stroke-width="4.2">
+      <line x1="64" y1="62" x2="64" y2="34"/>
+      <line x1="64" y1="62" x2="89" y2="51"/>
+      <line x1="64" y1="62" x2="81" y2="84"/>
+      <line x1="64" y1="62" x2="47" y2="84"/>
+      <line x1="64" y1="62" x2="39" y2="51"/>
+    </g>
+
+    <!-- Outer network nodes -->
+    <g fill="url(#emblemFill)">
+      <circle cx="64" cy="34" r="6"/>
+      <circle cx="89" cy="51" r="6"/>
+      <circle cx="81" cy="84" r="6"/>
+      <circle cx="47" cy="84" r="6"/>
+      <circle cx="39" cy="51" r="6"/>
+    </g>
+
+    <!-- Central hub ring -->
+    <circle cx="64" cy="62" r="10.5" fill="url(#emblemFill)"/>
+    <circle cx="64" cy="62" r="4.8" fill="#0b6e7b"/>
+  </g>
+</svg>

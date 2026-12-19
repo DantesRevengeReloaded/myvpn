@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=PokoNet
+GenericName=VPN Client
+Comment=Free multi-country OpenVPN client (VPNGate & custom .ovpn)
+Exec=/path/to/pokonet/bin/pokonet-gui
+Icon=/path/to/pokonet/assets/pokonet.svg
+Terminal=false
+Categories=Network;
+Keywords=vpn;openvpn;vpngate;proton;country;privacy;network;
+StartupNotify=true
+StartupWMClass=pokonet-gui

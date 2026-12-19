@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+configs/*.ovpn
+configs/*.auth
+configs/auth.txt
+pokonet.desktop
+AGENTS.md
+tests_cred/*
+!tests_cred/README.md

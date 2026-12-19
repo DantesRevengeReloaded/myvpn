@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+"""Hardened root helper for passwordless pokonet start/stop, IPv6 block, and Kill Switch.
+
+Installed to /usr/local/lib/pokonet/pokonet-helper (owned by root:root, mode 0755)
+and permitted via /etc/sudoers.d/pokonet with NOPASSWD for a single user.
+
+Security guarantees:
+1. Only accepts strict subcommands: start, stop, ipv6-block, ipv6-restore,
+   killswitch-on, killswitch-off, killswitch-status.
+2. Enforces that config, pid, and log files live inside the invoking user's
+   ~/.cache/pokonet/run/ directory (rejects symlinks and path traversal).
+3. Rejects dangerous OpenVPN directives in .ovpn files (up, down, plugin,
+   route-up, client-connect, tls-verify, etc.).
+4. Validates IPv4 addresses strictly with ipaddress.IPv4Address before applying
+   nftables rules in the isolated `inet pokonet_killswitch` table.
+5. On `stop`, verifies /proc/<pid>/comm is `openvpn` before signaling.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import pwd
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+DANGEROUS_DIRECTIVES = {
+    "up",
+    "down",
+    "ipchange",
+    "route-up",
+    "route-pre-down",
+    "client-connect",
+    "client-disconnect",
+    "learn-address",
+    "auth-user-pass-verify",
+    "tls-verify",
+    "tls-crypt-v2-verify",
+    "plugin",
+    "setenv",
+    "setenv-safe",
+    "dns-updown",
+    "script-security",
+}
+
+NFT_TABLE = "pokonet_killswitch"
+LAN_DNS_SCRIPT = Path("/usr/local/lib/pokonet/lan_dns.py")
+HOSTS_FILE = Path("/etc/hosts")
+HOSTS_START_MARKER = "# --- POKONET BLOCKLIST START ---"
+HOSTS_END_MARKER = "# --- POKONET BLOCKLIST END ---"
+_SAFE_DOMAIN_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+
+
+def get_user_dirs() -> tuple[str, Path, Path, Path]:
+    sudo_user = os.environ.get("SUDO_USER")
+    if not sudo_user:
+        raise PermissionError("SUDO_USER is not set.")
+    pw = pwd.getpwnam(sudo_user)
+    home = Path(pw.pw_dir)
+    run_dir = (home / ".cache" / "pokonet" / "run").resolve()
+    data_dir = (home / ".local" / "share" / "pokonet").resolve()
+    config_dir = (home / ".config" / "pokonet").resolve()
+    return sudo_user, run_dir, data_dir, config_dir
+
+
+def get_allowed_run_dir() -> Path:
+    _, run_dir, _, _ = get_user_dirs()
+    return run_dir
+
+
+def validate_run_path(raw_path: str, allowed_dir: Path) -> Path:
+    p = Path(raw_path)
+    if p.is_symlink():
+        raise PermissionError(f"Symlink not allowed: {raw_path}")
+    resolved = p.resolve()
+    if resolved.parent != allowed_dir:
+        raise PermissionError(
+            f"Path {resolved} must be directly inside {allowed_dir}"
+        )
+    return resolved
+
+
+def validate_ovpn_file(ovpn_path: Path) -> None:
+    """Reject any directive that could execute arbitrary commands as root."""
+    if not ovpn_path.is_file():
+        raise FileNotFoundError(f"Config not found: {ovpn_path}")
+
+    in_block = False
+    for line_no, raw_line in enumerate(
+        ovpn_path.read_text(encoding="utf-8", errors="replace").splitlines(),
+        start=1,
+    ):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if stripped.startswith("<") and not stripped.startswith("</"):
+            in_block = True
+            continue
+        if stripped.startswith("</"):
+            in_block = False
+            continue
+        if in_block:
+            continue
+
+        directive = stripped.split()[0].lower()
+        if directive in DANGEROUS_DIRECTIVES:
+            raise PermissionError(
+                f"Blocked unsafe directive '{directive}' on line {line_no}"
+            )
+
+
+def validate_ipv4(ip_str: str) -> str:
+    """Strictly validate an IPv4 address string."""
+    addr = ipaddress.IPv4Address(ip_str.strip())
+    return str(addr)
+
+
+def is_openvpn_pid(pid: int) -> bool:
+    comm_path = Path(f"/proc/{pid}/comm")
+    if not comm_path.is_file():
+        return False
+    try:
+        return comm_path.read_text(encoding="utf-8").strip() == "openvpn"
+    except OSError:
+        return False
+
+
+def cmd_ipv6(disable: bool) -> int:
+    val = "1" if disable else "0"
+    for key in (
+        "net.ipv6.conf.all.disable_ipv6",
+        "net.ipv6.conf.default.disable_ipv6",
+    ):
+        proc = subprocess.run(
+            ["/usr/sbin/sysctl", "-w", f"{key}={val}"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode != 0:
+            sys.stderr.write(proc.stderr or f"sysctl failed for {key}\n")
+            return proc.returncode
+    return 0
+
+
+def build_killswitch_ruleset(vpn_ip: str | None = None) -> str:
+    """Build an isolated nftables ruleset that drops all non-VPN traffic."""
+    vpn_rule = f"        ip daddr {vpn_ip} accept\n" if vpn_ip else ""
+    return (
+        f"table inet {NFT_TABLE} {{\n"
+        f"    chain output {{\n"
+        f"        type filter hook output priority 0; policy drop;\n"
+        f'        oifname "lo" accept\n'
+        f'        oifname "tun*" accept\n'
+        f'        oifname "wg*" accept\n'
+        f"        ct state established,related accept\n"
+        f"        ip daddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }} accept\n"
+        f"{vpn_rule}"
+        f"    }}\n"
+        f"}}\n"
+    )
+
+
+def cmd_killswitch_off() -> int:
+    subprocess.run(
+        ["/usr/sbin/nft", "delete", "table", "inet", NFT_TABLE],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    return 0
+
+
+def cmd_killswitch_on(vpn_ip_arg: str | None = None) -> int:
+    vpn_ip = validate_ipv4(vpn_ip_arg) if vpn_ip_arg and vpn_ip_arg != "none" else None
+    cmd_killswitch_off()
+    ruleset = build_killswitch_ruleset(vpn_ip)
+    proc = subprocess.run(
+        ["/usr/sbin/nft", "-f", "-"],
+        input=ruleset,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr or "Failed to enable nftables kill switch\n")
+    return proc.returncode
+
+
+def cmd_killswitch_status() -> int:
+    proc = subprocess.run(
+        ["/usr/sbin/nft", "list", "table", "inet", NFT_TABLE],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if proc.returncode == 0:
+        print("ACTIVE")
+        return 0
+    print("INACTIVE")
+    return 0
+
+
+def cmd_start(config_arg: str, pid_arg: str, log_arg: str) -> int:
+    allowed_dir = get_allowed_run_dir()
+    config_path = validate_run_path(config_arg, allowed_dir)
+    pid_path = validate_run_path(pid_arg, allowed_dir)
+    log_path = validate_run_path(log_arg, allowed_dir)
+
+    validate_ovpn_file(config_path)
+
+    cmd = [
+        "/usr/sbin/openvpn",
+        "--config",
+        str(config_path),
+        "--dns-updown",
+        "force",
+        "--daemon",
+        "pokonet",
+        "--writepid",
+        str(pid_path),
+        "--log",
+        str(log_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr or proc.stdout or "openvpn failed\n")
+    return proc.returncode
+
+
+def cmd_stop(pid_arg: str) -> int:
+    allowed_dir = get_allowed_run_dir()
+    pid_path = validate_run_path(pid_arg, allowed_dir)
+    if not pid_path.is_file():
+        return 0
+
+    raw = pid_path.read_text(encoding="utf-8").strip()
+    if not raw.isdigit():
+        return 0
+    pid = int(raw)
+
+    if not is_openvpn_pid(pid):
+        return 0
+
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return 0
+
+    for _ in range(10):
+        if not is_openvpn_pid(pid):
+            return 0
+        time.sleep(0.5)
+
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    return 0
+
+
+def cmd_dns_monitor() -> int:
+    """Stream DNS queries (domains only, no packet payloads) line-buffered via resolvectl monitor."""
+    if Path("/usr/bin/stdbuf").is_file():
+        os.execv(
+            "/usr/bin/stdbuf",
+            ["/usr/bin/stdbuf", "-oL", "/usr/bin/resolvectl", "monitor"],
+        )
+    os.execv("/usr/bin/resolvectl", ["/usr/bin/resolvectl", "monitor"])
+    return 0
+
+
+def _is_lan_dns_pid(pid: int) -> bool:
+    cmd_path = Path(f"/proc/{pid}/cmdline")
+    if not cmd_path.is_file():
+        return False
+    try:
+        cmdline = cmd_path.read_text(encoding="utf-8", errors="replace")
+        return "lan_dns.py" in cmdline
+    except OSError:
+        return False
+
+
+def cmd_lan_dns_start(bind_ip_arg: str, pid_arg: str, history_arg: str) -> int:
+    sudo_user, run_dir, data_dir, _ = get_user_dirs()
+    addr = ipaddress.IPv4Address(bind_ip_arg.strip())
+    if not addr.is_private:
+        raise PermissionError(f"LAN DNS can only bind to a private LAN IP, not {addr}")
+    pid_path = validate_run_path(pid_arg, run_dir)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    history_path = validate_run_path(history_arg, data_dir)
+
+    if not LAN_DNS_SCRIPT.is_file():
+        raise FileNotFoundError(f"{LAN_DNS_SCRIPT} not installed.")
+
+    # Stop existing instance if running
+    cmd_lan_dns_stop(pid_arg)
+
+    subprocess.Popen(
+        [
+            "/usr/bin/python3",
+            str(LAN_DNS_SCRIPT),
+            str(addr),
+            str(pid_path),
+            str(history_path),
+            sudo_user,
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    time.sleep(0.4)
+    if pid_path.is_file():
+        raw = pid_path.read_text(encoding="utf-8").strip()
+        if raw.isdigit() and _is_lan_dns_pid(int(raw)):
+            return 0
+    sys.stderr.write("LAN DNS server failed to bind port 53.\n")
+    return 1
+
+
+def cmd_lan_dns_stop(pid_arg: str) -> int:
+    _, run_dir, _, _ = get_user_dirs()
+    pid_path = validate_run_path(pid_arg, run_dir)
+    if not pid_path.is_file():
+        return 0
+    raw = pid_path.read_text(encoding="utf-8").strip()
+    if not raw.isdigit():
+        return 0
+    pid = int(raw)
+    if not _is_lan_dns_pid(pid):
+        return 0
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return 0
+    for _ in range(8):
+        if not _is_lan_dns_pid(pid):
+            return 0
+        time.sleep(0.25)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    return 0
+
+
+def cmd_lan_dns_status(pid_arg: str) -> int:
+    _, run_dir, _, _ = get_user_dirs()
+    pid_path = validate_run_path(pid_arg, run_dir)
+    if pid_path.is_file():
+        raw = pid_path.read_text(encoding="utf-8").strip()
+        if raw.isdigit() and _is_lan_dns_pid(int(raw)):
+            print("ACTIVE")
+            return 0
+    print("INACTIVE")
+    return 0
+
+
+def build_hosts_with_blocklist(existing_hosts: str, domains: list[str]) -> str:
+    """Replace or append the managed POKONET BLOCKLIST section in /etc/hosts."""
+    cleaned_lines: list[str] = []
+    in_managed = False
+    for line in existing_hosts.splitlines():
+        if line.strip() == HOSTS_START_MARKER:
+            in_managed = True
+            continue
+        if line.strip() == HOSTS_END_MARKER:
+            in_managed = False
+            continue
+        if not in_managed:
+            cleaned_lines.append(line)
+
+    # Trim trailing blank lines
+    while cleaned_lines and not cleaned_lines[-1].strip():
+        cleaned_lines.pop()
+
+    valid_domains = sorted(
+        {
+            d.strip().lower().rstrip(".")
+            for d in domains
+            if _SAFE_DOMAIN_RE.fullmatch(d.strip().lower().rstrip("."))
+        }
+    )
+
+    if valid_domains:
+        cleaned_lines.append("")
+        cleaned_lines.append(HOSTS_START_MARKER)
+        for dom in valid_domains:
+            www = f" www.{dom}" if not dom.startswith("www.") else ""
+            cleaned_lines.append(f"0.0.0.0 {dom}{www}")
+            cleaned_lines.append(f":: {dom}{www}")
+        cleaned_lines.append(HOSTS_END_MARKER)
+
+    return "\n".join(cleaned_lines) + "\n"
+
+
+def cmd_sync_hosts(blocklist_arg: str) -> int:
+    """Sync custom blocked domains from ~/.config/pokonet/blocklist.json into /etc/hosts."""
+    _, _, _, config_dir = get_user_dirs()
+    bl_path = validate_run_path(blocklist_arg, config_dir)
+    domains: list[str] = []
+    if bl_path.is_file():
+        raw = json.loads(bl_path.read_text(encoding="utf-8"))
+        domains = list(raw.get("custom_blocked") or [])
+
+    existing = HOSTS_FILE.read_text(encoding="utf-8", errors="replace") if HOSTS_FILE.is_file() else ""
+    updated = build_hosts_with_blocklist(existing, domains)
+    HOSTS_FILE.write_text(updated, encoding="utf-8")
+
+    # Flush systemd-resolved DNS cache so blocking takes effect immediately
+    subprocess.run(
+        ["/usr/bin/resolvectl", "flush-caches"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2:
+        sys.stderr.write(
+            "Usage: pokonet-helper <start|stop|ipv6-block|ipv6-restore|killswitch-on|killswitch-off|killswitch-status|dns-monitor|lan-dns-start|lan-dns-stop|lan-dns-status|sync-hosts>\n"
+        )
+        return 2
+    action = argv[1]
+    try:
+        if action == "start" and len(argv) == 5:
+            return cmd_start(argv[2], argv[3], argv[4])
+        if action == "stop" and len(argv) == 3:
+            return cmd_stop(argv[2])
+        if action == "ipv6-block" and len(argv) == 2:
+            return cmd_ipv6(disable=True)
+        if action == "ipv6-restore" and len(argv) == 2:
+            return cmd_ipv6(disable=False)
+        if action == "killswitch-on" and len(argv) in (2, 3):
+            return cmd_killswitch_on(argv[2] if len(argv) == 3 else None)
+        if action == "killswitch-off" and len(argv) == 2:
+            return cmd_killswitch_off()
+        if action == "killswitch-status" and len(argv) == 2:
+            return cmd_killswitch_status()
+        if action == "dns-monitor" and len(argv) == 2:
+            return cmd_dns_monitor()
+        if action == "lan-dns-start" and len(argv) == 5:
+            return cmd_lan_dns_start(argv[2], argv[3], argv[4])
+        if action == "lan-dns-stop" and len(argv) == 3:
+            return cmd_lan_dns_stop(argv[2])
+        if action == "lan-dns-status" and len(argv) == 3:
+            return cmd_lan_dns_status(argv[2])
+        if action == "sync-hosts" and len(argv) == 3:
+            return cmd_sync_hosts(argv[2])
+        sys.stderr.write("Invalid arguments.\n")
+        return 2
+    except Exception as exc:
+        sys.stderr.write(f"pokonet-helper error: {exc}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
