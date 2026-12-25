@@ -20,6 +20,7 @@ from .activity import (
     get_active_app_connections,
     parse_resolvectl_monitor_line,
 )
+from .firewall_tab import FirewallTab
 from .ip_check import get_public_ip_info
 from .lan_dns import BlocklistManager, LanDomainHistoryStore
 from .manager import PASSWORDLESS_HELPER, VpnManager
@@ -50,7 +51,7 @@ class PokoNetWindow(Gtk.Window):
 
     def __init__(self, manager: VpnManager | None = None) -> None:
         super().__init__(title=f"PokoNet v{__version__} — Network & VPN Control Panel")
-        self.set_default_size(760, 650)
+        self.set_default_size(840, 680)
         self.set_border_width(10)
         if ICON_PATH.is_file():
             try:
@@ -118,9 +119,15 @@ class PokoNetWindow(Gtk.Window):
 
         self.add(self.stack)
 
-        # Build the 5 control panel tabs (VPN & Tor merged into one layered panel)
+        # Build the 6 control panel tabs (VPN & Tor merged into one layered panel)
         self.stack.add_titled(self._build_vpn_tab(), "vpn", "VPN & Tor")
         self.stack.add_titled(self._build_privacy_tab(), "privacy", "Privacy")
+        self.firewall_tab = FirewallTab(
+            parent_window=self,
+            on_log=self._append_log,
+            on_open_privacy_tab=lambda: self.stack.set_visible_child_name("privacy"),
+        )
+        self.stack.add_titled(self.firewall_tab, "firewall", "Firewall")
         self.stack.add_titled(self._build_network_tab(), "network", "Network")
         self.stack.add_titled(self._build_devices_tab(), "devices", "Devices")
         self.stack.add_titled(self._build_activity_tab(), "activity", "History")
@@ -599,6 +606,8 @@ class PokoNetWindow(Gtk.Window):
             self.lbl_ks_status.set_markup(
                 "<b>Kill Switch:</b> <span foreground='#77767b'>Inactive</span>"
             )
+        if hasattr(self, "firewall_tab"):
+            self.firewall_tab.update_killswitch_status(active)
         return False
 
     def _on_run_leak_audit_clicked(self, _btn: Gtk.Button) -> None:
@@ -641,6 +650,12 @@ class PokoNetWindow(Gtk.Window):
                     self._audit_labels["dns"].set_text(f"VPN disconnected ({dns_str})")
 
                 self._update_ks_label(ks_active)
+                if hasattr(self, "firewall_tab"):
+                    self.firewall_tab.update_network_context(
+                        active_iface=net.interface,
+                        local_subnet=net.subnet,
+                        vpn_iface=net.vpn_interface,
+                    )
                 self.btn_leak_audit.set_sensitive(True)
                 return False
 
@@ -1471,6 +1486,12 @@ class PokoNetWindow(Gtk.Window):
                         f"— Router Primary DNS: <b>{GLib.markup_escape_text(net.local_ip)}</b>, Secondary DNS: <b>1.1.1.1</b></small></span>"
                     )
                 self._update_ks_label(ks_active)
+                if hasattr(self, "firewall_tab"):
+                    self.firewall_tab.update_network_context(
+                        active_iface=net.interface,
+                        local_subnet=net.subnet,
+                        vpn_iface=net.vpn_interface,
+                    )
 
                 if state.connected and state.server:
                     srv = state.server
@@ -1669,6 +1690,8 @@ class PokoNetWindow(Gtk.Window):
         self._refresh_all_async(include_ping=True)
         self._load_countries_async(force_refresh=True)
         self._scan_devices_async(active_sweep=False)
+        if hasattr(self, "firewall_tab"):
+            self.firewall_tab.refresh_async()
 
     def _load_countries_async(self, force_refresh: bool) -> None:
         source = self.combo_source.get_active_id() or "all"

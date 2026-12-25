@@ -57,6 +57,31 @@ _SAFE_DOMAIN_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
 )
 
+UFW_BIN = Path("/usr/sbin/ufw")
+UFW_DEFAULT_FILE = Path("/etc/default/ufw")
+UFW_CONF_FILE = Path("/etc/ufw/ufw.conf")
+_FW_ALLOWED_KEYS = {
+    "action",
+    "direction",
+    "protocol",
+    "port",
+    "source",
+    "destination",
+    "interface",
+    "comment",
+}
+_FW_VALID_ACTIONS = {"allow", "deny", "reject", "limit"}
+_FW_VALID_DIRECTIONS = {"in", "out"}
+_FW_VALID_PROTOCOLS = {"any", "tcp", "udp"}
+_FW_VALID_DEFAULT_DIRS = {"incoming", "outgoing", "routed"}
+_FW_VALID_DEFAULT_POLICIES = {"allow", "deny", "reject"}
+_FW_VALID_LOGGING = {"off", "low", "medium", "high", "full"}
+_FW_PORT_SINGLE_RE = re.compile(r"^[0-9]{1,5}$")
+_FW_PORT_RANGE_RE = re.compile(r"^([0-9]{1,5}):([0-9]{1,5})$")
+_FW_IFACE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,14}$")
+_FW_COMMENT_RE = re.compile(r"^[a-zA-Z0-9 _.,:/()+-]{0,80}$")
+_FW_NUMBERED_LINE_RE = re.compile(r"^\[\s*(\d+)\]\s+(.*)$")
+
 
 def get_user_dirs() -> tuple[str, Path, Path, Path]:
     sudo_user = os.environ.get("SUDO_USER")
@@ -425,10 +450,402 @@ def cmd_sync_hosts(blocklist_arg: str) -> int:
     return 0
 
 
+def _norm_ws(text: str) -> str:
+    return " ".join(text.strip().split())
+
+
+def _run_ufw(args: list[str], timeout: int = 15) -> subprocess.CompletedProcess[str]:
+    if not UFW_BIN.is_file():
+        raise FileNotFoundError(f"UFW binary not found at {UFW_BIN}")
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+    env["LANG"] = "C"
+    return subprocess.run(
+        [str(UFW_BIN)] + args,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=env,
+    )
+
+
+def parse_ufw_numbered_lines(output: str) -> list[tuple[int, str]]:
+    """Extract (1-based rule number, raw rule text) tuples from `ufw status numbered`."""
+    entries: list[tuple[int, str]] = []
+    for line in output.splitlines():
+        m = _FW_NUMBERED_LINE_RE.match(line.strip())
+        if m:
+            entries.append((int(m.group(1)), m.group(2).strip()))
+    return entries
+
+
+def read_ufw_conf_defaults(
+    default_file: Path = UFW_DEFAULT_FILE,
+    conf_file: Path = UFW_CONF_FILE,
+) -> dict[str, str]:
+    """Read configured UFW defaults & log level from config files (used when UFW is inactive)."""
+    defaults = {
+        "incoming": "deny",
+        "outgoing": "allow",
+        "routed": "disabled",
+        "logging": "low",
+    }
+    policy_map = {"DROP": "deny", "ACCEPT": "allow", "REJECT": "reject"}
+
+    if default_file.is_file():
+        try:
+            for line in default_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#") or "=" not in stripped:
+                    continue
+                key, val = stripped.split("=", 1)
+                val = val.strip().strip('"').strip("'").upper()
+                if key == "DEFAULT_INPUT_POLICY" and val in policy_map:
+                    defaults["incoming"] = policy_map[val]
+                elif key == "DEFAULT_OUTPUT_POLICY" and val in policy_map:
+                    defaults["outgoing"] = policy_map[val]
+                elif key == "DEFAULT_FORWARD_POLICY" and val in policy_map:
+                    defaults["routed"] = (
+                        "disabled" if val == "DROP" else policy_map[val]
+                    )
+        except OSError:
+            pass
+
+    if conf_file.is_file():
+        try:
+            for line in conf_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#") or "=" not in stripped:
+                    continue
+                key, val = stripped.split("=", 1)
+                val = val.strip().strip('"').strip("'").lower()
+                if key == "LOGLEVEL" and val in _FW_VALID_LOGGING:
+                    defaults["logging"] = val
+        except OSError:
+            pass
+
+    return defaults
+
+
+def validate_and_build_ufw_args(spec: dict) -> list[str]:
+    """Independently validate a firewall rule dict and return safe UFW argv list."""
+    if not isinstance(spec, dict):
+        raise ValueError("Rule spec must be a JSON object.")
+    unknown_keys = set(spec.keys()) - _FW_ALLOWED_KEYS
+    if unknown_keys:
+        raise ValueError(f"Unsupported rule fields: {', '.join(sorted(unknown_keys))}")
+
+    action = str(spec.get("action", "")).strip().lower()
+    direction = str(spec.get("direction", "")).strip().lower()
+    protocol = str(spec.get("protocol", "any")).strip().lower() or "any"
+    port = str(spec.get("port", "")).strip()
+    if port.lower() == "any":
+        port = ""
+    source = str(spec.get("source", "any")).strip() or "any"
+    if source.lower() in ("any", "anywhere", "0.0.0.0/0", "::/0"):
+        source = "any"
+    destination = str(spec.get("destination", "any")).strip() or "any"
+    if destination.lower() in ("any", "anywhere", "0.0.0.0/0", "::/0"):
+        destination = "any"
+    interface = str(spec.get("interface", "")).strip()
+    comment = str(spec.get("comment", "")).strip()
+
+    if action not in _FW_VALID_ACTIONS:
+        raise ValueError(f"Invalid action: {action!r}")
+    if direction not in _FW_VALID_DIRECTIONS:
+        raise ValueError(f"Invalid direction: {direction!r}")
+    if protocol not in _FW_VALID_PROTOCOLS:
+        raise ValueError(f"Invalid protocol: {protocol!r}")
+
+    if port:
+        if _FW_PORT_SINGLE_RE.fullmatch(port):
+            pnum = int(port)
+            if not (1 <= pnum <= 65535):
+                raise ValueError("Port must be 1-65535.")
+        else:
+            m = _FW_PORT_RANGE_RE.fullmatch(port)
+            if not m:
+                raise ValueError(f"Invalid port spec: {port!r}")
+            p1, p2 = int(m.group(1)), int(m.group(2))
+            if not (1 <= p1 <= 65535 and 1 <= p2 <= 65535) or p1 >= p2:
+                raise ValueError(f"Invalid port range: {port!r}")
+            if protocol == "any":
+                raise ValueError("Port range requires protocol 'tcp' or 'udp'.")
+
+    src_ver: int | None = None
+    dst_ver: int | None = None
+    if source != "any":
+        src_ver = ipaddress.ip_network(source, strict=False).version
+    if destination != "any":
+        dst_ver = ipaddress.ip_network(destination, strict=False).version
+    if src_ver and dst_ver and src_ver != dst_ver:
+        raise ValueError("Source and destination cannot mix IPv4 and IPv6.")
+
+    if interface and not _FW_IFACE_RE.fullmatch(interface):
+        raise ValueError(f"Invalid interface name: {interface!r}")
+    if comment and not _FW_COMMENT_RE.fullmatch(comment):
+        raise ValueError("Comment contains disallowed characters or exceeds 80 chars.")
+
+    args: list[str] = [action, direction]
+    if interface:
+        args.extend(["on", interface])
+    if protocol != "any":
+        args.extend(["proto", protocol])
+    args.extend(["from", source, "to", destination])
+    if port:
+        args.extend(["port", port])
+    if comment:
+        args.extend(["comment", comment])
+    return args
+
+
+def find_post_add_delete_index(
+    before_entries: list[tuple[int, str]],
+    after_entries: list[tuple[int, str]],
+    old_num: int,
+    expected_old_raw: str,
+) -> int | None:
+    """Locate the exact index of the old rule after adding its replacement.
+
+    Handles UFW's IPv4+IPv6 list concatenation where adding an IPv4 rule shifts
+    all subsequent IPv6 rule numbers by +1.
+    """
+    if before_entries == after_entries:
+        return None
+    target = _norm_ws(expected_old_raw)
+    matching_nums = [num for num, raw in after_entries if _norm_ws(raw) == target]
+    if not matching_nums:
+        # UFW updated the rule in-place (e.g. comment-only update)
+        return None
+    if len(matching_nums) == 1:
+        return matching_nums[0]
+    delta = len(after_entries) - len(before_entries)
+    shifted = old_num + max(0, delta)
+    if shifted in matching_nums:
+        return shifted
+    if old_num in matching_nums:
+        return old_num
+    return min(matching_nums, key=lambda n: abs(n - old_num))
+
+
+def cmd_fw_status() -> int:
+    """Return read-only JSON status snapshot of UFW."""
+    if not UFW_BIN.is_file():
+        print(json.dumps({"backend": "ufw", "ufw_installed": False, "enabled": False}))
+        return 0
+
+    proc_v = _run_ufw(["status", "verbose"])
+    if proc_v.returncode != 0:
+        sys.stderr.write(proc_v.stderr or proc_v.stdout or "ufw status verbose failed\n")
+        return proc_v.returncode
+
+    proc_n = _run_ufw(["status", "numbered"])
+    proc_a = _run_ufw(["show", "added"])
+
+    verbose_out = proc_v.stdout or ""
+    enabled = any(
+        line.strip().lower() == "status: active"
+        for line in verbose_out.splitlines()
+    )
+    payload = {
+        "backend": "ufw",
+        "ufw_installed": True,
+        "enabled": enabled,
+        "status_verbose": verbose_out,
+        "status_numbered": proc_n.stdout if proc_n.returncode == 0 else "",
+        "show_added": proc_a.stdout if proc_a.returncode == 0 else "",
+        "conf_defaults": read_ufw_conf_defaults(),
+    }
+    print(json.dumps(payload))
+    return 0
+
+
+def cmd_fw_enable() -> int:
+    proc = _run_ufw(["--force", "enable"])
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr or proc.stdout or "ufw enable failed\n")
+        return proc.returncode
+    print((proc.stdout or "Firewall enabled.").strip())
+    return 0
+
+
+def cmd_fw_disable() -> int:
+    proc = _run_ufw(["disable"])
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr or proc.stdout or "ufw disable failed\n")
+        return proc.returncode
+    print((proc.stdout or "Firewall disabled.").strip())
+    return 0
+
+
+def cmd_fw_default(direction: str, policy: str) -> int:
+    d = direction.strip().lower()
+    p = policy.strip().lower()
+    if d not in _FW_VALID_DEFAULT_DIRS:
+        raise ValueError(f"Invalid default direction: {d!r}")
+    if p not in _FW_VALID_DEFAULT_POLICIES:
+        raise ValueError(f"Invalid default policy: {p!r}")
+    proc = _run_ufw(["default", p, d])
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr or proc.stdout or "ufw default failed\n")
+        return proc.returncode
+    print((proc.stdout or f"Default {d} policy set to {p}.").strip())
+    return 0
+
+
+def cmd_fw_logging(level: str) -> int:
+    lvl = level.strip().lower()
+    if lvl not in _FW_VALID_LOGGING:
+        raise ValueError(f"Invalid logging level: {lvl!r}")
+    proc = _run_ufw(["logging", lvl])
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr or proc.stdout or "ufw logging failed\n")
+        return proc.returncode
+    print((proc.stdout or f"Logging set to {lvl}.").strip())
+    return 0
+
+
+def cmd_fw_add(rule_json: str) -> int:
+    if len(rule_json) > 2048:
+        raise ValueError("Rule JSON payload too large.")
+    spec = json.loads(rule_json)
+    args = validate_and_build_ufw_args(spec)
+    proc = _run_ufw(args)
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr or proc.stdout or "ufw add rule failed\n")
+        return proc.returncode
+    print((proc.stdout or "Rule added.").strip())
+    return 0
+
+
+def cmd_fw_delete(num_arg: str, expected_raw: str | None = None) -> int:
+    if not num_arg.isdigit():
+        raise ValueError(f"Invalid rule number: {num_arg!r}")
+    rule_num = int(num_arg)
+    if not (1 <= rule_num <= 9999):
+        raise ValueError("Rule number out of range.")
+
+    proc_n = _run_ufw(["status", "numbered"])
+    if proc_n.returncode != 0:
+        sys.stderr.write(proc_n.stderr or "Could not verify UFW rule numbers.\n")
+        return proc_n.returncode
+    entries = dict(parse_ufw_numbered_lines(proc_n.stdout or ""))
+    if rule_num not in entries:
+        sys.stderr.write(
+            f"Rule #{rule_num} does not exist (rules may have changed; please refresh).\n"
+        )
+        return 1
+    if expected_raw and _norm_ws(entries[rule_num]) != _norm_ws(expected_raw):
+        sys.stderr.write(
+            f"Rule #{rule_num} changed on disk since last refresh; refusing to delete wrong rule.\n"
+        )
+        return 1
+
+    proc = _run_ufw(["--force", "delete", str(rule_num)])
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr or proc.stdout or "ufw delete failed\n")
+        return proc.returncode
+    print((proc.stdout or f"Rule #{rule_num} deleted.").strip())
+    return 0
+
+
+def cmd_fw_edit(old_num_arg: str, expected_old_raw: str, new_rule_json: str) -> int:
+    """Safely edit a UFW rule: add replacement first, verify, then delete shifted old index."""
+    if not old_num_arg.isdigit():
+        raise ValueError(f"Invalid rule number: {old_num_arg!r}")
+    old_num = int(old_num_arg)
+    if not (1 <= old_num <= 9999):
+        raise ValueError("Rule number out of range.")
+    if len(new_rule_json) > 2048:
+        raise ValueError("Rule JSON payload too large.")
+
+    spec = json.loads(new_rule_json)
+    new_args = validate_and_build_ufw_args(spec)
+
+    proc_before = _run_ufw(["status", "numbered"])
+    if proc_before.returncode != 0:
+        sys.stderr.write(proc_before.stderr or "Could not read UFW rules before edit.\n")
+        return proc_before.returncode
+    before_entries = parse_ufw_numbered_lines(proc_before.stdout or "")
+    before_map = dict(before_entries)
+    if old_num not in before_map:
+        sys.stderr.write(f"Rule #{old_num} no longer exists; please refresh.\n")
+        return 1
+    if expected_old_raw and _norm_ws(before_map[old_num]) != _norm_ws(expected_old_raw):
+        sys.stderr.write(
+            f"Rule #{old_num} changed since last refresh; aborting edit safely.\n"
+        )
+        return 1
+    verified_old_raw = before_map[old_num]
+
+    # Step 1: Add the replacement rule FIRST so a failure leaves the old rule intact.
+    proc_add = _run_ufw(new_args)
+    if proc_add.returncode != 0:
+        sys.stderr.write(
+            proc_add.stderr or proc_add.stdout or "Failed to add replacement rule.\n"
+        )
+        return proc_add.returncode
+
+    # Step 2: Re-read numbered rules to locate the old rule's exact post-add index.
+    proc_after = _run_ufw(["status", "numbered"])
+    if proc_after.returncode != 0:
+        sys.stderr.write(proc_after.stderr or "Replacement added, but failed to re-read rules.\n")
+        return proc_after.returncode
+    after_entries = parse_ufw_numbered_lines(proc_after.stdout or "")
+    del_idx = find_post_add_delete_index(
+        before_entries, after_entries, old_num, verified_old_raw
+    )
+    if del_idx is not None:
+        proc_del = _run_ufw(["--force", "delete", str(del_idx)])
+        if proc_del.returncode != 0:
+            sys.stderr.write(
+                proc_del.stderr
+                or proc_del.stdout
+                or f"Replacement rule added, but deleting old rule #{del_idx} failed.\n"
+            )
+            return proc_del.returncode
+
+    print("Rule updated safely.")
+    return 0
+
+
+def cmd_fw_reset_safe(mode: str) -> int:
+    """Restore safe UFW baseline (Incoming=deny, Outgoing=allow, Logging=low, Enabled)."""
+    m = mode.strip().lower()
+    if m not in ("keep", "reset"):
+        raise ValueError("Mode must be 'keep' or 'reset'.")
+
+    steps: list[list[str]] = []
+    if m == "reset":
+        steps.append(["--force", "reset"])
+    steps.extend(
+        [
+            ["default", "deny", "incoming"],
+            ["default", "allow", "outgoing"],
+            ["logging", "low"],
+            ["--force", "enable"],
+        ]
+    )
+    for step_args in steps:
+        proc = _run_ufw(step_args)
+        if proc.returncode != 0:
+            sys.stderr.write(
+                proc.stderr or proc.stdout or f"ufw {' '.join(step_args)} failed\n"
+            )
+            return proc.returncode
+    print(
+        "Restored safe UFW defaults (existing rules preserved)."
+        if m == "keep"
+        else "Reset UFW and restored safe defaults."
+    )
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
         sys.stderr.write(
-            "Usage: pokonet-helper <start|stop|ipv6-block|ipv6-restore|killswitch-on|killswitch-off|killswitch-status|dns-monitor|lan-dns-start|lan-dns-stop|lan-dns-status|sync-hosts>\n"
+            "Usage: pokonet-helper <start|stop|ipv6-block|ipv6-restore|killswitch-on|killswitch-off|killswitch-status|dns-monitor|lan-dns-start|lan-dns-stop|lan-dns-status|sync-hosts|fw-status|fw-enable|fw-disable|fw-default|fw-logging|fw-add|fw-delete|fw-edit|fw-reset-safe>\n"
         )
         return 2
     action = argv[1]
@@ -457,6 +874,24 @@ def main(argv: list[str]) -> int:
             return cmd_lan_dns_status(argv[2])
         if action == "sync-hosts" and len(argv) == 3:
             return cmd_sync_hosts(argv[2])
+        if action == "fw-status" and len(argv) == 2:
+            return cmd_fw_status()
+        if action == "fw-enable" and len(argv) == 2:
+            return cmd_fw_enable()
+        if action == "fw-disable" and len(argv) == 2:
+            return cmd_fw_disable()
+        if action == "fw-default" and len(argv) == 4:
+            return cmd_fw_default(argv[2], argv[3])
+        if action == "fw-logging" and len(argv) == 3:
+            return cmd_fw_logging(argv[2])
+        if action == "fw-add" and len(argv) == 3:
+            return cmd_fw_add(argv[2])
+        if action == "fw-delete" and len(argv) in (3, 4):
+            return cmd_fw_delete(argv[2], argv[3] if len(argv) == 4 else None)
+        if action == "fw-edit" and len(argv) == 5:
+            return cmd_fw_edit(argv[2], argv[3], argv[4])
+        if action == "fw-reset-safe" and len(argv) == 3:
+            return cmd_fw_reset_safe(argv[2])
         sys.stderr.write("Invalid arguments.\n")
         return 2
     except Exception as exc:
